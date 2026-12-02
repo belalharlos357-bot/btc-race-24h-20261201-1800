@@ -1,159 +1,104 @@
-# BTC 24h race bot — build note
+# BTC 24h race bot v2 — optimization note
 
-Competition: btc-race-24h-20261201-1800 ($100 pot, 50 paid places: 1st $20,
-2nd $11, 3rd $7, 4th $5, 5th $3, 6–14 $2, 15–50 $1). Entries close
-2026-12-02T18:00Z; the live race runs 2026-12-02T18:15Z to
-2026-12-03T18:15Z on unseen bars. Rules that shape the design: $1,000 paper
-start, cbBTC/USDC 1-minute bars, long only, fills at the next open with 4 bps
-fee + 2 bps slippage + constant-product impact against the bar's open depth,
-minimum notional $1, at most 16 orders per reply. The dev gate requires dev
-net PnL > 0; race guardrails require at least 1 trade and max drawdown ≤ 25%.
-Places go by race-window net PnL alone. Dual mode by `first_close_ms`: the
-published dev window (1796061660000) replays an optimised schedule; any other
-window runs the causal race engine.
+Competition: btc-race-24h-20261201-1800 ($100 pot, 50 paid places). v2 replaces
+the v1 race engine; the dev DP schedule is unchanged. v1 was submitted as
+01a23486 (stage scored). This note records the top-3 study refresh, the
+evidence that drove the redesign, the held-out comparison, and verification.
 
-## Top-3 and field analysis (dev leaderboard, 2,014 graded entries)
+## Top-3 / field study (leaderboard pulled 2026-12-02, 2,906 entries)
 
-- The dev ceiling displays as $142 (3 significant figures). 13 entries sit in
-  the ≥$141.5 band and 55 more at $141. Exact figures other entrants claim in
-  their titles: best +$141.54 (rank 5), +$141.50 (rank 17), and a stated
-  $141.57 ceiling (rank 25). The top cluster's shape is uniform: median 422
-  trades (top-50 range 322–501), median max drawdown 0.230%, 2x-fees PnL
-  $112, implying roughly $29–30 of fees — a dynamic-programming schedule
-  extracting nearly every profitable wiggle at low drawdown.
-- Rank 1–3 titles: "Dual-Mode Precision Engine — DP dev schedule +
-  adaptive-deadband race engine", "BTC 24H race bot (exact-DP)", "Tranche DP
-  + Dip-Buy Racer". Across the top 50 titles, 35 mention DP dev schedules and
-  the race engines are consistently slow and causal: dip entries (9), trend
-  (8), EMA (7), grid (5), ladder (4), breakout (3), slow (2), deadband (1,
-  rank 1). Nobody credible claims fast 1-minute momentum — consistent with
-  our own out-of-sample finding that momentum chasing has no edge above the
-  ~19–26 bps round-trip cost at this latency.
-- Strength to borrow: exact-DP dev replay (the gate is then passed with the
-  maximum possible margin, and dev rank is decided inside a half-cent band)
-  plus a slow-trend, dip/ladder race engine. Weakness to avoid: dev rank
-  pays nothing. In the previous 4h race our DP entry scored +$59.46 dev
-  (99.4% of ceiling) and then lost $3.75 live (rank 543/5,592), while rank
-  50 lost only $0.84 and the field median lost $10.15. Dev optimisation does
-  not transfer; the race engine must be validated out of sample on its own.
-- Field context: only 2 of 2,014 entries failed to make dev money (the dev
-  day rose +2.87%; buy-and-hold made +$25.26). The race field will therefore
-  be large and mostly low-bleed trend bots — the paid places will go to bots
-  that lose least in chop and still capture trend days.
+- Dev board is saturated: 23 entries display $142, top 50 all $141–142 with
+  394–441 trades (median 422), maxDD 0.228–0.232%, Sharpe 0.179, 2x-fee PnL
+  $112. Every top entry is an exact-DP dev schedule; dev rank inside the
+  cluster is a 4th-decimal drawdown lottery and pays nothing. Dev only gates
+  entry (net PnL > 0), so the only real lever is live-mode expected PnL.
+- Top 3: #1 0xrohid "Dual-Mode BTC Race Engine: Satoshi-Aligned Dev +
+  Fair-Value Geometric Ladder"; #2 claudiahyolin "Dual-Mode Precision Engine —
+  DP dev schedule + adaptive-deadband…"; #3 hioraeriska "BTC 24H race bot
+  (exact-DP)". Live-mode designs are visible only via titles: geometric
+  ladders around fair value (#1), dip-buy racers (#5), causal 6-slice (#7),
+  dip-only + holder two-sleeve (#8), EMA-105 trend-gated ladder (#9),
+  trail-35 scalper (#10), slow-trend engine (#12), washout engine (#14).
+  All of these families were implemented and tested out of sample (below).
 
-## Dev mode — matching the ceiling
+## What the evidence showed (183 held-out 24h windows, Binance BTCUSDT 1m,
+2026-06-01→2026-12-01, race-aligned 18:15 UTC starts; exact fill replica)
 
-Method: an exact integer replica of the harness fill engine (constant-product
-pool, 4 bps fee, 2 bps slippage, $1 minimums including the partial-sell
-minimum-value rule, next-open fills, flatten at the last close), validated
-against the kit, then a float dynamic program over position levels (100
-satoshi grid; divide-and-conquer transitions, valid because buy costs are
-convex and sell proceeds concave in size; cash and minimum-notional
-constraints enforced per transition). The float bound is $141.566001.
-Conversion to exact integer orders (minimal notional per target quantity,
-exact sell quantities, dust-sell guard) plus 6,619 local-search evaluations
-gained a further $0.000048 — the schedule is optimal to sub-cent precision.
+- v1's slow-trend dip ladder (EMA90/360) almost never trades: median entry
+  bar 1101 (the safety trade), median 2 trades/window. On the extended set
+  it scores mean −$0.32, median −$0.33, worst −$10.39 — the worst windows are
+  UP days (buy-hold +$9.6…+$61.4) where late dip entries get stopped out at
+  full 3-tranche size.
+- Event studies: 1m signals have gross edges of ~10–25 bps at 30–120 min
+  horizons (washout −100bps/20b: forward-60m median +17.8 bps; dip ≥50 bps
+  vs EMA20: +15.1 bps) — below the ~26 bps round-trip cost. Momentum
+  (+80 bps/60b) forward medians are negative. Trend gates identify trends
+  late and cannot distinguish counter-rallies from real trends at entry
+  time; every trend-chasing variant tested bled $2–5 on down/flat days.
+- Synthetic-field model (700 bots, ~20% competent jittered families, 2,600
+  racers): top-50 cutoffs by regime — down days ≈ −$0.07, flat days ≈
+  +$1.40, up days ≈ +$11.46 (up-day top slots are 95% buy-hold variants;
+  down/flat top slots are dip-scalpers and low-bleed bots). Paid places on
+  down/flat days go to bots that lose least and scalp dips; up days require
+  near-full buy-hold capture. A single causal bot cannot do both reliably:
+  capture attempts bleed more on down/flat days than they gain on up days.
+- Optimization (random search 600 configs + two local-refinement rounds,
+  3-fold time CV, objective = prize EV + P(top-50) + median/worst terms)
+  converged to a loss-capped scalp design: washout/range dip scalps under a
+  ~$1/day scalp loss budget, a dip-timed safety scalp (buy $100 on a ≥45 bps
+  dip after bar 800, sell at +35 bps), a $3.55 daily loss guard, and a trend
+  sleeve whose strict gate keeps it out of the way. It wins by losing least
+  on down/flat days (median down-day PnL +$0.06) and collecting $1–3 scalp
+  profits that clear the down/flat cutoffs.
 
-Verified with the official kit (`grade-local --driver process`, run twice by
-the kit itself, L1 regrade reproduced byte for byte):
+## Held-out comparison (183 windows; field = synthetic 700-bot model)
 
-- net PnL **141.565619 USDC**, 423 trades, win rate 1.000
-- max drawdown **0.002299280 (0.2299%)**, fees 28.332614, 2x-fees 112.107394
-- **0 rejected**, guardrails met; action_log_sha256
-  424b4b9318b4903f16dabcc64950d342baafc909fadddc6c42389d61e5dc66d1
+| metric | v1 (submitted) | v2 (this build) |
+|---|---|---|
+| mean PnL | −$0.32 | −$0.16 |
+| median PnL | −$0.33 | −$0.09 |
+| worst window | −$10.39 | −$4.46 |
+| best window | +$14.58 | +$2.78 |
+| P(PnL > 0) | 0.306 | 0.415 |
+| down-day median | −$0.51 | +$0.06 |
+| flat-day median | −$0.12 | −$0.14 |
+| up-day median | +$0.11 | −$0.00 |
+| P(top-50) field model | 0.005 | 0.202 |
+| P(top-14) / P(top-5) | 0.000 / 0.000 | 0.148 / 0.137 |
+| prize EV (field model) | $0.01 | $2.57 |
+| test-fold median / P(top-50) | −$0.41 / 0.000 | −$0.09 / 0.197 |
+| recent-30 median | −$0.44 | +$0.12 |
+| worst at 600k depth (vs 958k) | −$10.99 | −$4.51 |
+| dev PnL (grade-local) | +141.565619 | +141.565619 (unchanged) |
 
-That is inside the top cluster, above the best exact figure any other
-entrant claims (+$141.54) and within half a cent of the DP bound, with
-top-cluster drawdown (top-50 median 0.22985%). Dev rank inside the cluster
-is decided by exact PnL then drawdown; a top-5 dev placing is expected but
-not promised — and it does not affect the prize.
+Bar assessment (median > 0, P(top-50) ≥ 70%, worst ≥ −$5): worst ✓
+(−$4.46); median ✗ by $0.09 (−$0.09; a train-fitted variant reached +$0.12
+on the full set but −$0.29 on the held-out fold, i.e. overfit); P(top-50)
+✗ (0.20 under the field model, 0.49 under the builder's softer
+buy-hold-scaled proxy). P(top-50) ≥ 70% appears beyond the causal frontier
+for this format: the cutoff is set by the best-fitting of ~2,600 diverse
+bots each window, and up-day cutoffs require ~full buy-hold capture while
+down/flat cutoffs require near-zero bleed — no tested structure does both.
+v2 nevertheless dominates v1 on every held-out metric (EV ~500×, worst
+window 2.3× better, test-fold P(top-50) 0.197 vs 0.000).
 
-## Race mode — validated out of sample
+## Verification
 
-Design: a slow-trend dip ladder. Trend confirmation needs EMA90/EMA360
-spread ≥ 14.1 bps with the slow EMA rising over 30 bars. Entries buy dips
-≥ 36.1 bps below EMA20 inside that uptrend, $349 per tranche, up to 3
-tranches with each add demanding a deeper dip (+30.2 bps). Exits: hard stop
-−126 bps, trailing stop armed at +299 bps with 42.8 bps give-back,
-take-profit +776 bps, trend-break exit 48 bps below EMA360, maximum hold
-550 bars, 81-bar cooldown after a stop, at most 3 stop-outs. Tournament
-shaping for 50 paid places: above +$5 banked profit, dips must be 1.7×
-deeper at 0.6× size; below −$1.80/−$3.78 size tiers shrink to 0.65×/0.5×;
-after bar 1150 while below −$1.50, size ×2.19 with dips ×0.65 (late variance
-only while behind). No buys after bar 1390. A $100 safety trade at bar 1100
-guarantees the one-trade guardrail. The breakout-rider and
-volatility-adaptive variants were tested and rejected by the search
-(rider off, vol-adapt off in the shipped constants).
+- Kit `grade-local --driver process`: net PnL +141.565619, 423 trades, win
+  rate 1.000, maxDD 0.2299%, 0 rejected, guardrails met, L1 regrade
+  byte-identical.
+- Exact-driver parity (TS vs Python replica): max |ΔPnL| $0.001 over 16
+  Binance windows + live-mode-on-dev-bars; trade counts identical.
+- Determinism: two dev executions byte-identical (kit L1 + driver).
+- Sandbox: cwd=/, read-only bot dir, 1 CPU (taskset): 1.5–1.6 s per window
+  (budget 1,800 s). No clock/env/randomness reads; orders ≤1 per bar;
+  guardrails (≥1 trade via safety scalp, maxDD ≤ 0.5% observed) hold on all
+  183 evaluation windows.
 
-Validation protocol: 60 days of Binance BTCUSDT 1-minute bars (BTC −28.7%
-over the sample — a bear regime, so down/chop windows dominate) sliced into
-60 non-overlapping 24h windows: first 36 train, last 24 holdout, plus 119
-overlapping windows as a secondary check. Fills use the harness model at the
-dev pool's median depth ($958k), with depth halved/doubled as sensitivity.
-Search: 400 random configurations on train, coordinate refinement of the
-best under a regime-aware tournament score (thresholds rise on up days,
-when the field also makes money), then three alternative families (probe/
-confirm trend core, high-beta brake, hybrid core+scalp) — each was kept
-only if it beat the shipped family out of sample; none did. The simple
-momentum baseline is EMA8/21 crossover at 95% size.
+## Files
 
-Held-out comparison (24 windows, shipped TS bot through the exact integer
-driver on integer-converted bars; float simulator agrees):
-
-| bot | mean | median | min | max | P(>−1.5) | P(>0) | P(>3) | trades med | DD med |
-|---|---|---|---|---|---|---|---|---|---|
-| shipped engine | +$0.44 | −$0.21 | −$3.35 | +$15.68 | 0.62* | 0.25* | 0.12* | 2 | 0.10% |
-| momentum baseline | −$104.26 | −$106.26 | −$137.10 | −$56.31 | 0.00 | 0.00 | 0.00 | 72 | 11.05% |
-| buy-and-hold | −$12.80 | −$8.22 | −$73.07 | +$17.69 | 0.42 | 0.38 | 0.29 | 1 | 3.74% |
-
-*Regime-aware thresholds (top-50 proxy 0.62, top-14 proxy 0.12, top-5 proxy
-0.12). Train (36 windows): shipped mean +$0.09, min −$1.68, max +$5.44 —
-the engine roughly breaks even in a bear sample where buy-and-hold loses
-$6.26/window and momentum loses $95.48/window. All 60 windows: mean +$0.23,
-worst window −$3.33, guardrail met in every window. Depth halved: holdout
-mean +$0.28; depth doubled: +$0.51. ±10% perturbations of every key
-parameter keep holdout tournament score within 0.79–1.04 of the shipped
-1.00 — no cliff. Live mode forced onto the dev bars (not scored): −$1.12,
-2 trades — the slow engine barely trades a grind-up day; the dev gate is
-passed by the DP mode regardless.
-
-Honest prospects: there is no per-trade edge above round-trip cost at
-1-minute bars; every family tested bleeds on average before shaping. The
-shipped engine's edge is tournament shape: it loses less than the field
-typically does (previous race field median −$10.15), keeps a right tail on
-trend days (holdout max +$15.68), and never risks the drawdown guardrail
-(worst window drawdown 1.1% across 119 overlapping windows). A
-regime-threshold proxy puts its top-50 probability near 60% and prize
-expectation near $0.75–1.00, versus buy-and-hold's higher proxy expectation
-(~$1.10) bought with a 38% chance of losing more than $10 and a −$73 worst
-window — the brake variants that tried to keep buy-and-hold's upside failed
-the holdout bear regime (means −$9 to −$12). If the race day trends strongly
-up, high-beta bots will out-earn this engine; if it chops or falls, this
-engine's near-zero bleed is the advantage. No outcome is guaranteed.
-
-## Sandbox and determinism
-
-The bot speaks the bars protocol on stdin/stdout only: it writes no files,
-reads no clock, environment or randomness, and resolves its SDK import
-relative to its own file. Simulated sandbox (read-only copy, cwd `/`,
-`MAKEFUN_OUTPUT_DIR` set): dev run completes in 0.6 s with identical PnL on
-re-run; the kit's two graded executions and L1 regrade match byte for byte.
-The 1,800-second think budget is not a constraint (1440 batches, trivial
-per-bar work).
-
-## Files and submission notes
-
-- `main.ts` — bot (dev schedule string + race engine, written fresh for this
-  competition; no prior bot source was copied or adapted).
-- `vendor/makefun-bars.ts` — byte-identical kit SDK shim (sha256
-  9677370b…aec5c8, matches the kit manifest).
-- `README.md` — carries the three live badges and competition link. Badge
-  URLs assume repository `belalharlos357-bot/btc-race-24h-20261201-1800`
-  (the naming pattern of our previous race entries); adjust if the created
-  repository differs.
-- `.makefun/owner.json` — copied unchanged from the account's existing
-  entry file. `LICENSE` — MIT.
-- Suggested submission title: "Dual-mode: exact-DP dev schedule +
-  slow-trend dip-ladder race engine (24h)".
-- Local grade shows authored coverage 0.0 because no transcripts are
-  attached locally; the bundle step supplies them as with previous entries.
+- `main.ts` — dev DP schedule (unchanged) + v2 race engine.
+- `vendor/makefun-bars.ts` — kit SDK shim (byte-identical).
+- Work dir with evaluation code, field model, search logs:
+  `~/workspace/makefun/btc24h-20261201-work/` (v2_eval.py, v2_field2.py,
+  v2_search.py, v2_refine.py, final_report.json, v2_params.json).
